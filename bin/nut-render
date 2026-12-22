@@ -7,7 +7,7 @@
 # Usage: nut-render [config dir, default /etc/nut]
 #
 # Required: ROLE (server|client), NUT_MONITOR_PASSWORD
-#   server: NUT_LOCAL_PASSWORD, NUT_ADMIN_PASSWORD (generated per start)
+#   server: NUT_LOCAL_PASSWORD (generated per start)
 #   client: UPS_HOST
 # Passwords must not contain whitespace or quotes.
 set -euo pipefail
@@ -29,7 +29,7 @@ umask 027
 
 case $ROLE in
   server)
-    : "${NUT_LOCAL_PASSWORD:?}" "${NUT_ADMIN_PASSWORD:?}"
+    : "${NUT_LOCAL_PASSWORD:?}"
     mode=netserver
     monitor="$UPS_NAME@localhost 1 upsmon-local $NUT_LOCAL_PASSWORD primary"
 
@@ -53,12 +53,6 @@ LISTEN 0.0.0.0 3493
 EOF
 
     cat > upsd.users <<EOF
-# Local only: used by nut-shutdown to send shutdown.reboot.
-[admin]
-  password = $NUT_ADMIN_PASSWORD
-  actions = SET FSD
-  instcmds = ALL
-
 # Local upsmon.
 [upsmon-local]
   password = $NUT_LOCAL_PASSWORD
@@ -81,7 +75,11 @@ AT LOWBATT * EXECUTE lowbatt
 AT FSD * EXECUTE fsd
 AT REPLBATT * EXECUTE replbatt
 # Only report lost contact if it lasts. The USB link drops briefly and often.
+# Both events can fire for one outage, and COMMOK cancels only one timer, so
+# replace any running timer instead of adding a second.
+AT COMMBAD * CANCEL-TIMER commbad
 AT COMMBAD * START-TIMER commbad 120
+AT NOCOMM * CANCEL-TIMER commbad
 AT NOCOMM * START-TIMER commbad 120
 AT COMMOK * CANCEL-TIMER commbad commok
 EOF

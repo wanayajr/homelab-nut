@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# upsmon's SHUTDOWNCMD. Notifies, has the UPS power-cycle (server only), then
-# powers off the host.
+# upsmon's SHUTDOWNCMD. Notifies, asks the host to power-cycle the UPS at the end
+# of its shutdown (server only), then powers off the host.
 set -uo pipefail
 
 [[ -r /run/nut/env ]] && . /run/nut/env
@@ -21,16 +21,14 @@ if [[ ${DRY_RUN:-false} == true ]]; then
 fi
 
 if [[ ${ROLE:-} == server ]]; then
-  # Without this, power returning mid-shutdown would leave the UPS on and the
-  # servers off, since they only auto-start on a cold boot. This Tripp Lite has
-  # no start-delay register, so shutdown.return isn't available. shutdown.reboot
-  # cuts the output after the delay and restores it once mains is present.
-  # Without an explicit delay the driver sends 10s, too short to finish powering off.
-  if upscmd -u admin -p "$(< /run/nut/admin_password)" "${UPS_NAME:-ups}@localhost" \
-      shutdown.reboot "${POWERCYCLE_DELAY:-120}"; then
-    log "UPS output turns off in ${POWERCYCLE_DELAY:-120}s"
+  # Asks the host's ups-powercut service to power-cycle the UPS once everything
+  # has stopped. Without it, power returning mid-shutdown would leave the servers
+  # off, since they only auto-start on a cold boot. It can't be done from here:
+  # shutdown.reboot cuts the output at once, and its delay is how long it stays off.
+  if [[ -e /run/nut-powercut/installed ]] && touch /run/nut-powercut/cut; then
+    log "the host power-cycles the UPS at the end of its shutdown"
   else
-    log "shutdown.reboot failed: the UPS will not power-cycle"
+    log "ups-powercut isn't installed on the host: the UPS will not power-cycle"
   fi
 fi
 

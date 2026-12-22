@@ -108,8 +108,10 @@ case $event in
     ;;
   host-shutdown)
     if [[ ${ROLE:-} == server ]]; then
-      send 5 stop_sign "$host powering off" \
-        "Clients are down. UPS output turns off in ${POWERCYCLE_DELAY:-120}s and returns with mains power."
+      next="The UPS cuts power once $host has stopped, and turns it back on with mains power."
+      [[ -e /run/nut-powercut/installed ]] \
+        || next="The UPS won't power-cycle, so $host may need its power button."
+      send 5 stop_sign "$host powering off" "Clients are down. $next"
     else
       # ntfy may already be going down; don't hold up the shutdown.
       send 4 stop_sign "$host powering off" "Shutting down on the UPS server's command."

@@ -17,11 +17,13 @@ random() { tr -dc A-Za-z0-9 < /dev/urandom | head -c 32 || true; }
 export NUT_MONITOR_PASSWORD
 NUT_MONITOR_PASSWORD=$(secret nut_monitor_password)
 if [[ $ROLE == server ]]; then
-  # Only used inside this container, so they're regenerated on every start.
-  export NUT_LOCAL_PASSWORD NUT_ADMIN_PASSWORD
+  # Only used inside this container, so it's regenerated on every start.
+  export NUT_LOCAL_PASSWORD
   NUT_LOCAL_PASSWORD=$(random)
-  NUT_ADMIN_PASSWORD=$(random)
-  (umask 077; printf '%s' "$NUT_ADMIN_PASSWORD" > /run/nut/admin_password)
+  # Left over if a shutdown was requested but never happened.
+  rm -f /run/nut-powercut/cut
+  [[ -e /run/nut-powercut/installed ]] \
+    || log "ups-powercut isn't installed on the host: the UPS won't power-cycle after a shutdown"
 fi
 
 nut-render /etc/nut
@@ -29,7 +31,7 @@ chgrp -R nut /etc/nut /run/nut
 
 # Non-secret settings for nut-notify and nut-shutdown, which upsmon and
 # upssched start with a reduced environment.
-for v in ROLE HOST_LABEL DRY_RUN TZ UPS_NAME UPS_HOST BATTERY_LOW POWERCYCLE_DELAY NTFY_URL NTFY_TOPIC NUT_STATE_DIR; do
+for v in ROLE HOST_LABEL DRY_RUN TZ UPS_NAME UPS_HOST BATTERY_LOW NTFY_URL NTFY_TOPIC NUT_STATE_DIR; do
   [[ $ROLE == server && $v == UPS_HOST ]] && continue  # The server watches localhost.
   printf 'export %s=%q\n' "$v" "${!v-}"
 done > /run/nut/env
