@@ -88,6 +88,12 @@ case $event in
     fi
     ;;
   lowbatt)
+    # Also raised on mains while the battery recharges, such as at the first boot
+    # after an outage. NUT only shuts down when it's on battery as well.
+    if [[ " $(var ups.status) " == *" OL "* ]]; then
+      log "battery is below ${low}% but on mains, not alerting"
+      exit 0
+    fi
     touch "$state/lowbatt-notified"
     c=$(clients)
     send 5 rotating_light,battery "Battery low: shutting down homelab" \
