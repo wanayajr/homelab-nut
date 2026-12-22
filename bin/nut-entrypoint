@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Container entrypoint: renders config, runs the NUT daemons for ROLE, and
+# exits if one dies so Docker restarts the container.
+set -euo pipefail
+
+log() { echo "nut-entrypoint: $*" >&2; }
+
+export NUT_STATE_DIR=/var/lib/nut-state
+mkdir -p /run/nut "$NUT_STATE_DIR"
+# A PID file left by the previous run makes upsmon refuse to start. Alpine's
+# build keeps upsmon's in /run, outside the /run/nut tmpfs.
+rm -f /run/*.pid /run/nut/*.pid
+
+secret() { tr -d '\r\n' < "/run/secrets/$1"; }
+random() { tr -dc A-Za-z0-9 < /dev/urandom | head -c 32 || true; }
+
+export NUT_MONITOR_PASSWORD
+NUT_MONITOR_PASSWORD=$(secret nut_monitor_password)
+if [[ $ROLE == server ]]; then
+  # Only used inside this container, so they're regenerated on every start.
+  export NUT_LOCAL_PASSWORD NUT_ADMIN_PASSWORD
+  NUT_LOCAL_PASSWORD=$(random)
+  NUT_ADMIN_PASSWORD=$(random)
+  (umask 077; printf '%s' "$NUT_ADMIN_PASSWORD" > /run/nut/admin_password)
+fi
+
+nut-render /etc/nut
+chgrp -R nut /etc/nut /run/nut
+
+# Non-secret settings for nut-notify and nut-shutdown, which upsmon and
+# upssched start with a reduced environment.
+for v in ROLE HOST_LABEL DRY_RUN TZ UPS_NAME UPS_HOST BATTERY_LOW POWERCYCLE_DELAY NTFY_URL NTFY_TOPIC NUT_STATE_DIR; do
+  [[ $ROLE == server && $v == UPS_HOST ]] && continue  # The server watches localhost.
+  printf 'export %s=%q\n' "$v" "${!v-}"
+done > /run/nut/env
+
+[[ ${DRY_RUN:-false} == true ]] && log "DRY_RUN is on: shutdowns are logged, not performed"
+
+pids=()
+if [[ $ROLE == server ]]; then
+  # Restart the driver if it gives up on the USB device instead of
+  # taking the whole container down.
+  (
+    while :; do
+      "/usr/lib/nut/${UPS_DRIVER:-usbhid-ups}" -a "${UPS_NAME:-ups}" -u root -F || true
+      log "driver exited, restarting in 5s"
+      sleep 5
+    done
+  ) &
+  driver_loop=$!
+  pids+=("$driver_loop")
+  upsd -u root -F &
+  pids+=($!)
+fi
+upsmon -F &
+pids+=($!)
+
+if [[ $ROLE == server && -f $NUT_STATE_DIR/shutdown-pending ]]; then
+  log "booted after a UPS shutdown, reporting in ${BOOT_REPORT_DELAY:-300}s"
+  (sleep "${BOOT_REPORT_DELAY:-300}"; nut-notify restored) &
+fi
+
+stop() {
+  log "stopping"
+  # Daemons in the foreground don't write PID files, so `-c stop` can't find
+  # them. Stop the driver loop first so it doesn't restart the driver, then
+  # signal everything else (-1 skips PID 1 and this shell).
+  [[ $ROLE == server ]] && kill "$driver_loop" 2>/dev/null
+  kill -TERM -1 2>/dev/null
+  wait "${pids[@]}" 2>/dev/null
+  exit 0
+}
+trap stop TERM INT
+
+set +e
+wait -n "${pids[@]}"
+log "a NUT daemon exited ($?), stopping so Docker restarts the container"
+kill "${pids[@]}" 2>/dev/null
+exit 1

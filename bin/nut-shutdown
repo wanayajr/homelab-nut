@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# upsmon's SHUTDOWNCMD. Notifies, has the UPS power-cycle (server only), then
+# powers off the host.
+set -uo pipefail
+
+[[ -r /run/nut/env ]] && . /run/nut/env
+
+state=${NUT_STATE_DIR:-/var/lib/nut-state}
+log() { echo "nut-shutdown: $*" >&2; }
+
+if [[ ${ROLE:-} == server ]]; then
+  # Tells the next boot to report "power restored".
+  date '+%a %b %-d %H:%M' > "$state/shutdown-pending"
+fi
+
+nut-notify host-shutdown
+
+if [[ ${DRY_RUN:-false} == true ]]; then
+  log "DRY_RUN: not power-cycling the UPS or powering off"
+  exit 0
+fi
+
+if [[ ${ROLE:-} == server ]]; then
+  # Without this, power returning mid-shutdown would leave the UPS on and the
+  # servers off, since they only auto-start on a cold boot. This Tripp Lite has
+  # no start-delay register, so shutdown.return isn't available. shutdown.reboot
+  # cuts the output after the delay and restores it once mains is present.
+  # Without an explicit delay the driver sends 10s, too short to finish powering off.
+  if upscmd -u admin -p "$(< /run/nut/admin_password)" "${UPS_NAME:-ups}@localhost" \
+      shutdown.reboot "${POWERCYCLE_DELAY:-120}"; then
+    log "UPS output turns off in ${POWERCYCLE_DELAY:-120}s"
+  else
+    log "shutdown.reboot failed: the UPS will not power-cycle"
+  fi
+fi
+
+log "powering off"
+if [[ -S /run/dbus/system_bus_socket ]] && command -v dbus-send >/dev/null; then
+  dbus-send --system --print-reply --dest=org.freedesktop.login1 /org/freedesktop/login1 \
+    org.freedesktop.login1.Manager.PowerOff boolean:false && exit 0
+  log "logind PowerOff failed"
+fi
+exec shutdown -h now

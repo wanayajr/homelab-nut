@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# Sends UPS events to ntfy. upssched's CMDSCRIPT, also called by nut-shutdown
+# and nut-entrypoint.
+#
+# Usage: nut-notify <event>
+set -uo pipefail
+
+[[ -r /run/nut/env ]] && . /run/nut/env
+
+event=${1:?usage: nut-notify <event>}
+host=${HOST_LABEL:-$(hostname -s)}
+state=${NUT_STATE_DIR:-/var/lib/nut-state}
+ups="${UPS_NAME:-ups}@${UPS_HOST:-localhost}"
+low=${BATTERY_LOW:-50}
+token=""
+[[ -r /run/secrets/ntfy_token ]] && token=$(tr -d '\r\n' < /run/secrets/ntfy_token)
+dry=""
+[[ ${DRY_RUN:-false} == true ]] && dry="[DRY RUN] "
+
+log() { echo "nut-notify: $*" >&2; }
+
+# send <priority 1-5> <tags,comma,separated> <title> <message> [retry for N seconds]
+send() {
+  local body deadline=$(( $(date +%s) + ${5:-0} ))
+  local -a auth=()
+  [[ -n $token ]] && auth=(-H "Authorization: Bearer $token")
+  body=$(jq -nc --arg topic "${NTFY_TOPIC:?}" --arg title "$dry$3" --arg message "$4" \
+    --argjson priority "$1" --arg tags "$2" \
+    '{topic: $topic, title: $title, message: $message, priority: $priority, tags: ($tags | split(","))}')
+  while :; do
+    if curl -fsS --max-time 5 "${auth[@]}" -d "$body" "${NTFY_URL:?}" >/dev/null; then
+      log "sent: $3"
+      return 0
+    fi
+    if (( $(date +%s) >= deadline )); then
+      log "failed to send: $3"
+      return 1
+    fi
+    sleep 10
+  done
+}
+
+var() { upsc "$ups" "$1" 2>/dev/null; }
+
+battery() {
+  local charge runtime
+  charge=$(var battery.charge)
+  runtime=$(var battery.runtime)
+  printf 'Battery %s%%' "${charge:-?}"
+  [[ $runtime =~ ^[0-9]+$ ]] && printf ', ~%d min left' $(( runtime / 60 ))
+}
+
+duration() {
+  local s=$1
+  if (( s >= 3600 )); then printf '%dh %dm' $(( s / 3600 )) $(( s % 3600 / 60 ))
+  else printf '%dm %ds' $(( s / 60 )) $(( s % 60 )); fi
+}
+
+# Hosts whose upsmon is logged in to this upsd, by short name where DNS has one.
+clients() {
+  local ip name
+  upsc -c "$ups" 2>/dev/null | grep -vE '^(127\.|::1$)' | while read -r ip; do
+    name=$(getent hosts "$ip" | awk '{print $2}')
+    name=${name%%.*}
+    echo "${name:-$ip}"
+  done | sort -u | paste -sd, - | sed 's/,/, /g'
+}
+
+case $event in
+  onbatt)
+    date +%s > "$state/onbatt-since"
+    send 4 zap "Power outage: UPS on battery" "$(battery). The homelab shuts down at ${low}%."
+    ;;
+  online)
+    if [[ -f $state/onbatt-since ]]; then
+      since=$(< "$state/onbatt-since")
+      rm -f "$state/onbatt-since"
+      send 3 electric_plug "Power restored" \
+        "Back on mains after $(duration $(( $(date +%s) - since ))) on battery. $(battery)."
+    else
+      send 3 electric_plug "Power restored" "UPS is back on mains. $(battery)."
+    fi
+    ;;
+  lowbatt)
+    touch "$state/lowbatt-notified"
+    c=$(clients)
+    send 5 rotating_light,battery "Battery low: shutting down homelab" \
+      "$(battery) (threshold ${low}%). Shutting down ${c:+$c, then }$host."
+    ;;
+  fsd)
+    # lowbatt already announced this shutdown.
+    [[ -n $(find "$state/lowbatt-notified" -mmin -10 2>/dev/null) ]] && exit 0
+    c=$(clients)
+    send 5 rotating_light "Forced shutdown: shutting down homelab" \
+      "$(battery). Shutting down ${c:+$c, then }$host."
+    ;;
+  host-shutdown)
+    if [[ ${ROLE:-} == server ]]; then
+      send 5 stop_sign "$host powering off" \
+        "Clients are down. UPS output turns off in ${POWERCYCLE_DELAY:-120}s and returns with mains power."
+    else
+      # ntfy may already be going down; don't hold up the shutdown.
+      send 4 stop_sign "$host powering off" "Shutting down on the UPS server's command."
+    fi
+    ;;
+  restored)
+    # Called at boot after a UPS shutdown. ntfy may still be starting, so retry.
+    since=$(cat "$state/shutdown-pending" 2>/dev/null)
+    c=$(clients)
+    send 3 white_check_mark "Power restored: homelab back online" \
+      "Recovered from the UPS shutdown at ${since:-unknown time}. $(battery). Clients back: ${c:-none}." 900 \
+      && rm -f "$state/shutdown-pending" "$state/lowbatt-notified" "$state/onbatt-since"
+    ;;
+  replbatt)
+    send 4 warning "Replace UPS battery" "The UPS reports that its battery needs replacing."
+    ;;
+  commbad)
+    send 4 warning "Lost contact with UPS" "No data from $ups for 2 minutes. Shutdown protection is not active."
+    ;;
+  commok)
+    send 3 white_check_mark "UPS contact restored" "$(battery)."
+    ;;
+  test)
+    send 2 test_tube "Test from $host" "$(battery). Clients: $(clients)."
+    ;;
+  *)
+    log "unknown event: $event"
+    exit 1
+    ;;
+esac

@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# Renders this host's NUT config from environment variables.
+#
+# Used by the container entrypoint, and by the native deploy for hosts that run
+# NUT from their package manager.
+#
+# Usage: nut-render [config dir, default /etc/nut]
+#
+# Required: ROLE (server|client), NUT_MONITOR_PASSWORD
+#   server: NUT_LOCAL_PASSWORD, NUT_ADMIN_PASSWORD (generated per start)
+#   client: UPS_HOST
+# Passwords must not contain whitespace or quotes.
+set -euo pipefail
+
+: "${ROLE:?ROLE must be server or client}"
+: "${NUT_MONITOR_PASSWORD:?}"
+
+out=${1:-/etc/nut}
+UPS_NAME=${UPS_NAME:-ups}
+BATTERY_LOW=${BATTERY_LOW:-50}
+RUN_AS_USER=${RUN_AS_USER:-root}
+UPSMON_SECONDARY=${UPSMON_SECONDARY:-secondary}  # "slave" for NUT < 2.8.
+SHUTDOWNCMD=${SHUTDOWNCMD:-/usr/local/bin/nut-shutdown}
+POWERDOWNFLAG=${POWERDOWNFLAG:-/run/nut/killpower}
+
+mkdir -p "$out"
+cd "$out"
+umask 027
+
+case $ROLE in
+  server)
+    : "${NUT_LOCAL_PASSWORD:?}" "${NUT_ADMIN_PASSWORD:?}"
+    mode=netserver
+    monitor="$UPS_NAME@localhost 1 upsmon-local $NUT_LOCAL_PASSWORD primary"
+
+    cat > ups.conf <<EOF
+maxretry = 3
+retrydelay = 5
+
+[$UPS_NAME]
+  driver = ${UPS_DRIVER:-usbhid-ups}
+  port = auto
+  vendorid = ${UPS_VENDORID:?}
+  desc = "${UPS_DESC:-UPS}"
+  # Raise low battery from our own threshold, not the firmware's.
+  ignorelb
+  override.battery.charge.low = $BATTERY_LOW
+$( [[ -n ${RUNTIME_LOW:-} ]] && echo "  override.battery.runtime.low = $RUNTIME_LOW" )
+EOF
+
+    cat > upsd.conf <<EOF
+LISTEN 0.0.0.0 3493
+EOF
+
+    cat > upsd.users <<EOF
+# Local only: used by nut-shutdown to send shutdown.reboot.
+[admin]
+  password = $NUT_ADMIN_PASSWORD
+  actions = SET FSD
+  instcmds = ALL
+
+# Local upsmon.
+[upsmon-local]
+  password = $NUT_LOCAL_PASSWORD
+  upsmon primary
+
+# Every client host. Secondary: can watch the UPS, can't trigger a shutdown.
+[upsmon]
+  password = $NUT_MONITOR_PASSWORD
+  upsmon secondary
+EOF
+
+    cat > upssched.conf <<EOF
+CMDSCRIPT /usr/local/bin/nut-notify
+PIPEFN /run/nut/upssched.pipe
+LOCKFN /run/nut/upssched.lock
+
+AT ONBATT * EXECUTE onbatt
+AT ONLINE * EXECUTE online
+AT LOWBATT * EXECUTE lowbatt
+AT FSD * EXECUTE fsd
+AT REPLBATT * EXECUTE replbatt
+# Only report lost contact if it lasts. The USB link drops briefly and often.
+AT COMMBAD * START-TIMER commbad 120
+AT NOCOMM * START-TIMER commbad 120
+AT COMMOK * CANCEL-TIMER commbad commok
+EOF
+    notify="SYSLOG+EXEC"
+    ;;
+
+  client)
+    : "${UPS_HOST:?}"
+    mode=netclient
+    monitor="$UPS_NAME@$UPS_HOST 1 upsmon $NUT_MONITOR_PASSWORD $UPSMON_SECONDARY"
+    # The server reports events. A client only reports its own shutdown.
+    notify="SYSLOG"
+    ;;
+
+  *) echo "nut-render: unknown ROLE '$ROLE'" >&2; exit 1 ;;
+esac
+
+echo "MODE=$mode" > nut.conf
+
+cat > upsmon.conf <<EOF
+RUN_AS_USER $RUN_AS_USER
+MONITOR $monitor
+MINSUPPLIES 1
+SHUTDOWNCMD "$SHUTDOWNCMD"
+NOTIFYCMD /usr/sbin/upssched
+POWERDOWNFLAG $POWERDOWNFLAG
+POLLFREQ 5
+POLLFREQALERT 5
+DEADTIME 15
+# Primary: how long to wait for clients to disconnect before shutting down.
+HOSTSYNC 15
+FINALDELAY 5
+
+NOTIFYFLAG ONBATT $notify
+NOTIFYFLAG ONLINE $notify
+NOTIFYFLAG LOWBATT $notify
+NOTIFYFLAG FSD $notify
+NOTIFYFLAG REPLBATT $notify
+NOTIFYFLAG COMMBAD $notify
+NOTIFYFLAG COMMOK $notify
+NOTIFYFLAG NOCOMM $notify
+NOTIFYFLAG SHUTDOWN SYSLOG
+EOF
