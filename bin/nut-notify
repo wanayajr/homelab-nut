@@ -7,6 +7,12 @@ set -uo pipefail
 
 [[ -r /run/nut/env ]] && . /run/nut/env
 
+# upssched discards the output of delayed events such as commbad. Send it to the
+# container's log instead, through PID 1's stderr.
+if [[ ! -e /proc/$$/fd/2 || /proc/$$/fd/2 -ef /dev/null ]] && [[ -w /proc/1/fd/2 ]]; then
+  exec 2>/proc/1/fd/2
+fi
+
 event=${1:?usage: nut-notify <event>}
 host=${HOST_LABEL:-$(hostname -s)}
 state=${NUT_STATE_DIR:-/var/lib/nut-state}
